@@ -1,0 +1,53 @@
+#include <DHT.h>
+#include <TM1637Display.h>
+
+#define DHTPIN 9
+#define DHTTYPE DHT11
+
+#define CLK 10
+#define DIO 11
+
+#define RED_LED 7
+#define GREEN_LED 6
+#define BUZZER 8
+
+DHT dht(DHTPIN, DHTTYPE);
+TM1637Display display(CLK, DIO);
+
+void setup() {
+  pinMode(RED_LED, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+
+  dht.begin();
+  display.setBrightness(7);
+
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(BUZZER, LOW);
+}
+
+void loop() {
+  float temp = dht.readTemperature();
+
+  if (isnan(temp)) {
+    display.showNumberDec(0000);
+    return;
+  }
+
+  int temperature = (int)temp;
+  display.showNumberDec(temperature);
+
+  if (temperature > 38) {
+    digitalWrite(RED_LED, HIGH);
+    digitalWrite(GREEN_LED, LOW);
+    digitalWrite(BUZZER, HIGH);
+  } 
+  else {
+    digitalWrite(RED_LED, LOW);
+    digitalWrite(GREEN_LED, HIGH);
+    digitalWrite(BUZZER, LOW);
+  }
+
+  delay(1000);
+}
