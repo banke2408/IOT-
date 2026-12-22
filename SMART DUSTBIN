@@ -1,73 +1,96 @@
-// Uno R3, 9600 baud. Automatic level control, no serial commands.
-// D3: two yellow float leads between D3 and GND. Remove the test jumper.
-// D8: active-LOW relay IN. D6: active-HIGH buzzer driver.
-// D2 is unused. The float alone controls the pump.
-//
-// With this reversed float, HIGH = wet. A disconnected float lead also
-// reads HIGH and can start the pump. Supervise the prototype. Test with
-// the motor power unplugged. For open-wire protection, use a float that
-// closes when wet and set WET_LEVEL to LOW. No blockage protection.
+// Smart dustbin | Arduino Uno R3 (5 V) | Serial Monitor: 9600 baud
+// Front HC-SR04: TRIG D2, ECHO D3. Lid HC-SR04: TRIG D4, ECHO D5.
+// Both sensors: Uno 5V and GND. D6: active buzzer module IN (5V, GND).
+// D7: 330 ohms -> green anode. D8: 330 ohms -> red anode. Cathodes to GND.
+// D9: positional servo signal. Use separate 5 V for servo power, common GND.
+// Test with the linkage disconnected first. Keep fingers clear of the lid.
 
 #include <Arduino.h>
+#include <Servo.h>
 
-const byte FLOAT_PIN = 3, RELAY_PIN = 8, BUZZER_PIN = 6;
-const byte WET_LEVEL = HIGH;
-const byte RELAY_ON = LOW, RELAY_OFF = HIGH;
-const uint32_t FILTER_MS = 80;
-const uint32_t UNSTABLE_MS = 250;
+const byte FRONT_TRIG = 2, FRONT_ECHO = 3;
+const byte LEVEL_TRIG = 4, LEVEL_ECHO = 5;
+const byte BUZZER = 6, GREEN_LED = 7, RED_LED = 8, SERVO_PIN = 9;
 
-const byte UNKNOWN = 0, DRY = 1, WET = 2, UNSTABLE = 3;
-byte state = UNKNOWN;
-byte lastReading;
-uint32_t changedAt, lastStableAt;
+// Adjust these values for your bin.
+const float EMPTY_CM = 20.0;       // Closed sensor face to empty floor, in cm
+const int OPEN_CM = 30;            // Approach distance
+const int HOLD_CM = 35;            // Extra margin to prevent rapid closing
+const unsigned long HOLD_MS = 3000;
+const int CLOSED_ANGLE = 15;       // Servo shaft angles, not lid angles
+const int OPEN_ANGLE = 95;         // Swap these two values for reverse travel
+const byte BUZZER_ON = HIGH;       // Use LOW only for a low-trigger module
+const int FULL_PERCENT = 80;       // 4 cm gap if EMPTY_CM is 20
+const int RESET_PERCENT = 70;      // 6 cm gap if EMPTY_CM is 20
 
-void setState(byte next) {
-  if (next == state) return;
-  state = next;
-  if (state == WET) {
-    digitalWrite(BUZZER_PIN, LOW);
-    digitalWrite(RELAY_PIN, RELAY_ON);
+const int EMPTY_MM = int(EMPTY_CM * 10.0 + 0.5);
+const unsigned long PING_MS = 75;   // Only one ultrasonic transmitter per turn
+const unsigned long SETTLE_MS = 800;
+const unsigned long FAULT_MS = 2000;
+Servo lid;
+int angle = CLOSED_ANGLE;
+bool opening = false;
+byte nearCount = 0;
+unsigned long lastSeen, lastStep, closedAt, lastPing, lastPrint;
+bool levelNext = false;
+int frontMM = 0, gapMM = 0, fillPct = 0;
+int samples[3];
+byte sampleCount = 0;
+bool full = false, levelFault = false, beeping = false;
+unsigned long lastGroup, beepStart;
+
+bool closed() {
+  return !opening && angle == CLOSED_ANGLE;
+}
+
+bool canMeasure(unsigned long now) {
+  return closed() && now - closedAt >= SETTLE_MS;
+}
+
+// Return millimetres. Zero means the echo is missing or outside usable range.
+int pingMM(byte trig, byte echo) {
+  digitalWrite(trig, LOW);
+  delayMicroseconds(3);
+  digitalWrite(trig, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trig, LOW);
+  unsigned long us = pulseIn(echo, HIGH, 12000UL);
+  if (!us) return 0;
+  int mm = (us * 10UL + 29UL) / 58UL;
+  return (mm >= 20 && mm <= 2000) ? mm : 0;
+}
+
+void readFront() {
+  frontMM = pingMM(FRONT_TRIG, FRONT_ECHO);
+  unsigned long now = millis();
+  bool near = frontMM > 0 && frontMM <= (opening ? HOLD_CM : OPEN_CM) * 10;
+  if (near) {
+    lastSeen = now;
+    if (nearCount < 2) ++nearCount;
+    // Confirm approach twice when closed. Reverse immediately while closing.
+    if (nearCount >= 2 || angle != CLOSED_ANGLE) {
+      opening = true;
+      sampleCount = 0;
+    }
   } else {
-    digitalWrite(RELAY_PIN, RELAY_OFF);
-    digitalWrite(BUZZER_PIN, HIGH);
-  }
-
-  if (state == UNSTABLE) {
-    Serial.println(F("D3 UNSTABLE | Pump OFF | Buzzer ON"));
-  } else {
-    Serial.print(lastReading == HIGH ? F("D3 HIGH | ") : F("D3 LOW | "));
-    Serial.println(state == WET ? F("WET | Pump ON | Buzzer OFF")
-                               : F("DRY | Pump OFF | Buzzer ON"));
+    nearCount = 0;
+    if (opening && now - lastSeen >= HOLD_MS) opening = false;
   }
 }
 
-void setup() {
-  digitalWrite(RELAY_PIN, RELAY_OFF);
-  pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW);
-  pinMode(BUZZER_PIN, OUTPUT);
-  pinMode(FLOAT_PIN, INPUT_PULLUP);
-  Serial.begin(9600);
-  Serial.println(F("BOOT | Float control"));
-  lastReading = digitalRead(FLOAT_PIN);
-  changedAt = lastStableAt = millis();
-}
-
-void loop() {
-  const byte reading = digitalRead(FLOAT_PIN);
-  const uint32_t now = millis();
-
-  if (reading != lastReading) {
-    lastReading = reading;
-    changedAt = now;
-  }
-
-  // Reject brief switch bounce without stopping the loop.
-  if (now - changedAt >= FILTER_MS) {
-    lastStableAt = now;
-    setState(reading == WET_LEVEL ? WET : DRY);
-  } else if (now - lastStableAt >= UNSTABLE_MS) {
-    // Stop if the signal keeps flickering. Recover on a stable reading.
-    setState(UNSTABLE);
+void moveLid(unsigned long now) {
+  int target = opening ? OPEN_ANGLE : CLOSED_ANGLE;
+  if (target == angle || now - lastStep < 20) return;
+  lastStep = now;
+  int delta = target - angle;
+  angle += constrain(delta, -2, 2);
+  lid.write(angle);
+  if (closed()) {
+    closedAt = now;
+    lastGroup = now + SETTLE_MS;  // Start the fault timer after settling
+    sampleCount = 0;
   }
 }
+
+int middleOfThree(int a, int b, int c) {
+  return a + b + c - min(a, min(b, c)) - max(a, max(b, c));
