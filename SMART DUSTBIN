@@ -1,0 +1,73 @@
+// Uno R3, 9600 baud. Automatic level control, no serial commands.
+// D3: two yellow float leads between D3 and GND. Remove the test jumper.
+// D8: active-LOW relay IN. D6: active-HIGH buzzer driver.
+// D2 is unused. The float alone controls the pump.
+//
+// With this reversed float, HIGH = wet. A disconnected float lead also
+// reads HIGH and can start the pump. Supervise the prototype. Test with
+// the motor power unplugged. For open-wire protection, use a float that
+// closes when wet and set WET_LEVEL to LOW. No blockage protection.
+
+#include <Arduino.h>
+
+const byte FLOAT_PIN = 3, RELAY_PIN = 8, BUZZER_PIN = 6;
+const byte WET_LEVEL = HIGH;
+const byte RELAY_ON = LOW, RELAY_OFF = HIGH;
+const uint32_t FILTER_MS = 80;
+const uint32_t UNSTABLE_MS = 250;
+
+const byte UNKNOWN = 0, DRY = 1, WET = 2, UNSTABLE = 3;
+byte state = UNKNOWN;
+byte lastReading;
+uint32_t changedAt, lastStableAt;
+
+void setState(byte next) {
+  if (next == state) return;
+  state = next;
+  if (state == WET) {
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(RELAY_PIN, RELAY_ON);
+  } else {
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+    digitalWrite(BUZZER_PIN, HIGH);
+  }
+
+  if (state == UNSTABLE) {
+    Serial.println(F("D3 UNSTABLE | Pump OFF | Buzzer ON"));
+  } else {
+    Serial.print(lastReading == HIGH ? F("D3 HIGH | ") : F("D3 LOW | "));
+    Serial.println(state == WET ? F("WET | Pump ON | Buzzer OFF")
+                               : F("DRY | Pump OFF | Buzzer ON"));
+  }
+}
+
+void setup() {
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(FLOAT_PIN, INPUT_PULLUP);
+  Serial.begin(9600);
+  Serial.println(F("BOOT | Float control"));
+  lastReading = digitalRead(FLOAT_PIN);
+  changedAt = lastStableAt = millis();
+}
+
+void loop() {
+  const byte reading = digitalRead(FLOAT_PIN);
+  const uint32_t now = millis();
+
+  if (reading != lastReading) {
+    lastReading = reading;
+    changedAt = now;
+  }
+
+  // Reject brief switch bounce without stopping the loop.
+  if (now - changedAt >= FILTER_MS) {
+    lastStableAt = now;
+    setState(reading == WET_LEVEL ? WET : DRY);
+  } else if (now - lastStableAt >= UNSTABLE_MS) {
+    // Stop if the signal keeps flickering. Recover on a stable reading.
+    setState(UNSTABLE);
+  }
+}
